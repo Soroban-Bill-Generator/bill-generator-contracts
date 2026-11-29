@@ -2,8 +2,10 @@
 
 **Repository:** `bill-generator-contracts`  
 **Crate:** `invoice_registry`  
-**Target Runtime:** Soroban Protocol 22 (`soroban-sdk = "22.0.0"`)  
-**Cross-References:**  
+**Contract Version:** `0.2.0`  
+**Target Runtime:** Soroban Protocol 30 (`soroban-sdk = "30.0.0"`)  
+**Build Toolchain:** Rust `stable` with `wasm32v1-none`, `stellar-cli` v30.0.0+  
+**Cross-References:**
 - Backend API Specification: [`bill-generator-backend/openapi.yaml`](../../bill-generator-backend/openapi.yaml)
 - Frontend Integration Specification: [`bill-generator-frontend/docs/INTEGRATION_SPEC.md`](../../bill-generator-frontend/docs/INTEGRATION_SPEC.md)
 - Root Project Plan: [`PROJECT_PLAN.md`](../../PROJECT_PLAN.md)
@@ -12,15 +14,16 @@
 
 ## 1. Overview & Purpose
 
-The `InvoiceRegistry` smart contract acts as the on-chain settlement agent and immutable proof-of-issuance anchor for the Stellar Bill Generator platform.
+The `InvoiceRegistry` smart contract acts as the on-chain settlement agent and immutable proof-of-issuance anchor for the StellarBills platform.
 
 ### Core Principles
 1. **Zero Customer PII On-Chain:** Customer names, addresses, emails, line-item descriptions, and tax numbers are strictly prohibited from on-chain storage.
 2. **Cryptographic Proof of Issuance:** Each invoice anchors a 32-byte SHA-256 digest of its canonical JSON representation (RFC 8785) at registration.
 3. **Dual Settlement Support:**
-   - **Soroban-Native Settlement (`pay_invoice`):** The contract acts as the atomic settlement coordinator, transferring SEP-41 tokens from payer to issuer and updating on-chain state to `Paid`.
-   - **Direct Stellar L1 Reconciliation (`record_direct_settlement`):** For invoices paid via Stellar Classic L1 (XLM or classic trustline assets with invoice memo), the merchant/issuer commits the verified 32-byte transaction hash to reconcile the on-chain registry without double-charging tokens.
-4. **Permanent Replay Protection:** Invoices cannot be re-registered, re-paid, or modified once terminal status is reached.
+   - **Soroban-Native Settlement (`pay_invoice`):** The contract acts as the atomic settlement coordinator, transferring SEP-41 tokens from payer to issuer (net) and to the treasury (platform fee) in one invocation, then marking the invoice `Paid`.
+   - **Direct Stellar L1 Reconciliation (`record_direct_settlement`):** For invoices paid via Stellar Classic L1 (XLM or classic trustline assets with invoice memo), the issuer commits the verified 32-byte transaction hash and the amount received, reconciling the registry without moving tokens.
+4. **Permanent Replay Protection:** Invoices cannot be re-registered, re-paid, or modified once a terminal status is reached.
+5. **Operational Controls:** A configurable platform fee, a pause switch, and a Wasm upgrade path are gated behind the contract admin.
 
 ---
 
@@ -63,29 +66,68 @@ pub enum InvoiceStatus {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvoiceRecord {
-    pub issuer: Address,         // Merchant Stellar Address
-    pub amount: i128,            // Required payment amount in token minor units
-    pub token: Address,          // Payment token contract address (SEP-41 / SAC)
-    pub content_hash: BytesN<32>,// SHA-256 hash of RFC 8785 canonical invoice JSON
-    pub status: InvoiceStatus,   // Current on-chain lifecycle state
-    pub payment_ref: BytesN<32>, // 32-byte payment reference (tx hash or zeroes if unpaid)
-    pub settled_at: u64,         // Ledger timestamp when marked Paid
+    pub issuer: Address,          // Merchant Stellar Address
+    pub payer: Option<Address>,   // On-chain payer; None for Classic settlements
+    pub amount: i128,             // Gross amount owed, in token minor units
+    pub fee: i128,                // Platform fee frozen at registration
+    pub token: Address,           // SEP-41 / SAC payment token address
+    pub content_hash: BytesN<32>, // SHA-256 hash of RFC 8785 canonical invoice JSON
+    pub status: InvoiceStatus,    // Current on-chain lifecycle state
+    pub payment_ref: BytesN<32>,  // Settlement receipt or zeroes while unpaid
+    pub created_at: u64,          // Ledger timestamp at registration
+    pub due_at: u64,              // Expiry timestamp, or 0 for no expiry
+    pub settled_at: u64,          // Ledger timestamp when marked Paid
+    pub paid_amount: i128,        // Amount actually settled
 }
 ```
 
-### 2.6 Storage Keys & TTL Constants
+### 2.6 Contract Configuration (`Config`)
+```rust
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Config {
+    pub admin: Address,    // Admin address
+    pub treasury: Address, // Recipient of the platform fee
+    pub fee_bps: u32,      // Fee for newly registered invoices, in basis points
+    pub paused: bool,      // When true, registrations and settlements are rejected
+    pub version: u32,      // Schema / upgrade counter
+}
+```
+
+### 2.7 Aggregate Counters (`Stats`)
+```rust
+#[contracttype]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Stats {
+    pub total_invoices: u32,
+    pub total_settled: u32,
+    pub total_cancelled: u32,
+    pub total_volume: i128, // Gross settled value (mixed tokens, informational)
+    pub total_fees: i128,   // Fees accrued through on-chain settlement
+}
+```
+
+### 2.8 Storage Keys & Constants
 ```rust
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
-    Admin,
-    Invoice(BytesN<32>),
+    Config,                    // Instance: Config
+    Stats,                     // Instance: Stats
+    Invoice(BytesN<32>),       // Persistent: InvoiceRecord
+    IssuerInvoices(Address),   // Persistent: ordered Vec<BytesN<32>> per issuer
 }
 
-// Storage lifecycle thresholds:
-pub const LEDGER_THRESHOLD: u32 = 17_280;  // ~1 day (at 5 seconds per ledger)
-pub const LEDGER_EXTEND_TO: u32 = 518_400; // ~30 days
+pub const MAX_FEE_BPS: u32 = 1_000;         // 10% ceiling
+pub const BPS_DENOMINATOR: i128 = 10_000;
+pub const MAX_PAGE_SIZE: u32 = 50;
+
+// Persistent / instance storage lifecycle thresholds:
+pub const TTL_THRESHOLD: u32 = 17_280;  // ~1 day (at 5 seconds per ledger)
+pub const TTL_EXTEND_TO: u32 = 518_400; // ~30 days
 ```
+
+Invoice records, issuer indexes, config and stats have their TTL extended on every read and write. Every state-changing entrypoint also bumps instance storage.
 
 ---
 
@@ -97,18 +139,25 @@ pub struct InvoiceRegistry;
 
 #[contractimpl]
 impl InvoiceRegistry {
-    /// Initialize contract admin. Callable exactly once.
+    /// Runs once at deployment, atomically with contract creation.
     ///
-    /// # Arguments
-    /// * `admin` - The address granted administrative privileges.
-    pub fn initialize(env: Env, admin: Address) -> Result<(), ContractError>;
+    /// # Errors
+    /// * `InvalidFee` if `fee_bps > MAX_FEE_BPS`.
+    pub fn __constructor(
+        env: Env,
+        admin: Address,
+        treasury: Address,
+        fee_bps: u32,
+    ) -> Result<(), ContractError>;
 
-    /// Register a new invoice commitment on-chain.
+    /// Registers a new invoice commitment on-chain.
     ///
     /// # Requirements
     /// * `issuer.require_auth()` is enforced.
+    /// * The contract is not paused.
     /// * `amount > 0`.
-    /// * `invoice_id` must not already exist in persistent storage.
+    /// * `due_at == 0` or `due_at > ledger.timestamp()`.
+    /// * `invoice_id` must not already exist.
     pub fn register_invoice(
         env: Env,
         issuer: Address,
@@ -116,54 +165,121 @@ impl InvoiceRegistry {
         amount: i128,
         token: Address,
         content_hash: BytesN<32>,
+        due_at: u64,
     ) -> Result<(), ContractError>;
 
-    /// Settle invoice on-chain using Soroban SEP-41 token transfer.
+    /// Settles an invoice using a SEP-41 transfer.
     ///
     /// # Requirements
     /// * `payer.require_auth()` is enforced.
-    /// * `invoice_id` must exist and have status `InvoiceStatus::Unpaid`.
-    /// * Transfers `amount` from `payer` to `invoice.issuer` via token client.
-    /// * Transitions status to `InvoiceStatus::Paid`.
-    /// * Records `payment_ref` (hash of invocation) and `settled_at` timestamp.
+    /// * The contract is not paused.
+    /// * `invoice_id` exists and is `Unpaid`.
+    /// * The invoice has not passed `due_at`.
+    /// * Transfers `amount - fee` from `payer` to `invoice.issuer` and `fee`
+    ///   from `payer` to `Config.treasury`.
+    /// * Transitions status to `Paid`, recording `payer`, `payment_ref`,
+    ///   `settled_at` and `paid_amount`.
     pub fn pay_invoice(
         env: Env,
         payer: Address,
         invoice_id: BytesN<32>,
     ) -> Result<(), ContractError>;
 
-    /// Settle invoice on-chain after verified direct Stellar L1 payment.
+    /// Reconciles an invoice paid directly on Stellar Classic.
     ///
     /// # Requirements
-    /// * `issuer.require_auth()` is enforced.
-    /// * `invoice_id` must exist and have status `InvoiceStatus::Unpaid`.
-    /// * Transitions status to `InvoiceStatus::Paid`.
-    /// * Records `payment_ref` (the 32-byte Stellar L1 transaction hash) and `settled_at`.
+    /// * `issuer.require_auth()` is enforced and must be the invoice issuer.
+    /// * The contract is not paused.
+    /// * `invoice_id` exists and is `Unpaid`.
+    /// * `paid_amount >= invoice.amount`.
+    /// * No tokens move. `fee` is set to zero, and `payment_ref`,
+    ///   `paid_amount` and `settled_at` are recorded.
     pub fn record_direct_settlement(
         env: Env,
         issuer: Address,
         invoice_id: BytesN<32>,
         payment_ref: BytesN<32>,
+        paid_amount: i128,
     ) -> Result<(), ContractError>;
 
-    /// Cancel an unpaid invoice commitment.
+    /// Cancels an unpaid invoice.
     ///
     /// # Requirements
-    /// * `issuer.require_auth()` is enforced.
-    /// * `invoice_id` must exist and have status `InvoiceStatus::Unpaid`.
-    /// * Transitions status to `InvoiceStatus::Cancelled`.
+    /// * `issuer.require_auth()` is enforced and must be the invoice issuer.
+    /// * `invoice_id` exists and is `Unpaid`.
+    /// * Cancellation remains available while the contract is paused.
     pub fn cancel_invoice(
         env: Env,
         issuer: Address,
         invoice_id: BytesN<32>,
     ) -> Result<(), ContractError>;
 
-    /// Query an invoice record.
+    /// Pauses or resumes registrations and settlements. Admin only.
+    pub fn set_paused(env: Env, admin: Address, paused: bool) -> Result<(), ContractError>;
+
+    /// Updates the fee applied to invoices registered from now on. Admin only.
     ///
-    /// Extends persistent storage TTL on read.
+    /// # Errors
+    /// * `InvalidFee` if `fee_bps > MAX_FEE_BPS`.
+    pub fn set_fee_bps(env: Env, admin: Address, fee_bps: u32) -> Result<(), ContractError>;
+
+    /// Updates the platform-fee recipient. Admin only.
+    pub fn set_treasury(
+        env: Env,
+        admin: Address,
+        treasury: Address,
+    ) -> Result<(), ContractError>;
+
+    /// Hands the admin role to `new_admin`. Both addresses must authorize.
+    pub fn transfer_admin(
+        env: Env,
+        admin: Address,
+        new_admin: Address,
+    ) -> Result<(), ContractError>;
+
+    /// Upgrades the contract Wasm and increments `Config.version`. Admin only.
+    pub fn upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm_hash: BytesN<32>,
+    ) -> Result<(), ContractError>;
+
+    /// Returns an invoice record, extending its TTL on read.
     pub fn get_invoice(env: Env, invoice_id: BytesN<32>) -> Option<InvoiceRecord>;
+
+    /// Returns the contract configuration.
+    pub fn get_config(env: Env) -> Config;
+
+    /// Returns the contract admin address.
+    pub fn get_admin(env: Env) -> Address;
+
+    /// Returns aggregate counters.
+    pub fn get_stats(env: Env) -> Stats;
+
+    /// Returns the number of invoices registered by an issuer.
+    pub fn get_issuer_invoice_count(env: Env, issuer: Address) -> u32;
+
+    /// Returns one page of an issuer's invoice ids.
+    ///
+    /// # Errors
+    /// * `InvalidPageSize` if `limit == 0` or `limit > MAX_PAGE_SIZE`.
+    pub fn get_issuer_invoices(
+        env: Env,
+        issuer: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<BytesN<32>>, ContractError>;
 }
 ```
+
+### 3.1 Generated Client Behaviour
+
+The SDK 30 TypeScript/Rust clients expose two forms for fallible entrypoints:
+
+- `method(...)` returns the success type directly (e.g. `()`, `Vec<BytesN<32>>`) and panics/traps if the contract returns an error.
+- `try_method(...)` returns the full result, allowing errors to be inspected programmatically (the form used by the test suite).
+
+Read-only getters never return `Result`.
 
 ---
 
@@ -171,8 +287,8 @@ impl InvoiceRegistry {
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Unpaid : register_invoice (issuer.require_auth)
-    Unpaid --> Paid : pay_invoice (payer.require_auth + token.transfer)
+    [*] --> Unpaid : __constructor + register_invoice (issuer.require_auth)
+    Unpaid --> Paid : pay_invoice (payer.require_auth + token transfers)
     Unpaid --> Paid : record_direct_settlement (issuer.require_auth)
     Unpaid --> Cancelled : cancel_invoice (issuer.require_auth)
 
@@ -181,40 +297,60 @@ stateDiagram-v2
 ```
 
 ### Invariants
-1. **Immutability of Terminal States:** Once `InvoiceRecord.status` is `Paid` or `Cancelled`, no further mutations are allowed. Subsequent calls to `pay_invoice`, `record_direct_settlement`, or `cancel_invoice` fail immediately with `ContractError::AlreadyPaid` or `ContractError::AlreadyCancelled`.
+1. **Immutability of Terminal States:** Once `InvoiceRecord.status` is `Paid` or `Cancelled`, no further mutations are allowed. Subsequent calls to `pay_invoice`, `record_direct_settlement`, or `cancel_invoice` fail with `ContractError::AlreadyPaid` or `ContractError::AlreadyCancelled`.
 2. **Duplicate Protection:** Registering an existing `invoice_id` fails with `ContractError::InvoiceAlreadyExists`.
-3. **Amount Protection:** In `pay_invoice`, the transferred token amount is strictly read from storage (`record.amount`), preventing any front-end price tampering.
+3. **Amount Protection:** In `pay_invoice`, the transferred amount is strictly read from storage (`record.amount`), preventing front-end price tampering.
+4. **Frozen Fees:** `InvoiceRecord.fee` is computed as `floor(amount * fee_bps / 10_000)` at registration. Later `set_fee_bps` calls never alter existing invoices.
+5. **Zero Fee On Classic Reconciliation:** `record_direct_settlement` zeroes the invoice fee because the fee cannot be collected inside that call; fee settlement for Classic payments is handled off-chain.
+6. **Expiry:** When `due_at != 0`, `pay_invoice` fails with `ContractError::InvoiceExpired` once `ledger.timestamp() > due_at`. Direct settlement is not blocked by expiry because the L1 payment may already have happened.
+7. **Pause Semantics:** While `Config.paused` is true, `register_invoice`, `pay_invoice` and `record_direct_settlement` fail with `ContractError::ContractPaused`. `cancel_invoice` and all read-only methods remain available.
+8. **Admin Authority:** Only `Config.admin` may call `set_paused`, `set_fee_bps`, `set_treasury`, `transfer_admin` and `upgrade`. `transfer_admin` requires authorization from both the old and the new admin.
+9. **Single Initialization:** The constructor runs exactly once, atomically with deployment, so the contract can never be re-initialized.
 
 ---
 
 ## 5. Contract Errors & Event Specification
 
 ### 5.1 Error Codes (`ContractError`)
+Codes are stable and part of the public interface. New variants must be appended.
+
 ```rust
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum ContractError {
-    AlreadyInitialized = 1,
-    Unauthorized = 2,
-    InvalidAmount = 3,
-    InvoiceAlreadyExists = 4,
-    InvoiceNotFound = 5,
-    AlreadyPaid = 6,
-    AlreadyCancelled = 7,
-    TransferFailed = 8,
+    Unauthorized = 1,
+    InvalidAmount = 2,
+    InvoiceAlreadyExists = 3,
+    InvoiceNotFound = 4,
+    AlreadyPaid = 5,
+    AlreadyCancelled = 6,
+    TransferFailed = 7,
+    ContractPaused = 8,
+    InvalidFee = 9,
+    InvalidDueDate = 10,
+    InvoiceExpired = 11,
+    InsufficientPayment = 12,
+    NotInitialized = 13,
+    InvalidPageSize = 14,
 }
 ```
 
 ### 5.2 Emitted Events
-All events are emitted using `env.events().publish(topics, data)`:
+Events use `#[contractevent]`. The first topic is the snake-cased struct name; `#[topic]` fields follow in declaration order. Remaining fields are event data.
 
-| Event Name | Topics | Data Payload | Trigger Condition |
+| Event Struct | Topics | Data Payload | Trigger Condition |
 | :--- | :--- | :--- | :--- |
-| `register` | `(Symbol::new(&env, "register"), issuer: Address, invoice_id: BytesN<32>)` | `(amount: i128, token: Address, content_hash: BytesN<32>)` | Invoice registered. |
-| `pay` | `(Symbol::new(&env, "pay"), invoice_id: BytesN<32>, payer: Address)` | `(amount: i128, settled_at: u64)` | Paid via Soroban token transfer. |
-| `settle_direct` | `(Symbol::new(&env, "settle_direct"), invoice_id: BytesN<32>, issuer: Address)` | `(payment_ref: BytesN<32>, settled_at: u64)` | Reconciled after direct L1 payment. |
-| `cancel` | `(Symbol::new(&env, "cancel"), invoice_id: BytesN<32>, issuer: Address)` | `()` | Invoice cancelled. |
+| `Initialized` | `("initialized", admin)` | `treasury: Address`, `fee_bps: u32` | Constructor runs at deployment. |
+| `InvoiceRegistered` | `("invoice_registered", issuer, invoice_id)` | `amount: i128`, `fee: i128`, `token: Address`, `content_hash: BytesN<32>`, `due_at: u64` | Invoice registered. |
+| `InvoicePaid` | `("invoice_paid", invoice_id, payer)` | `issuer: Address`, `amount: i128`, `fee: i128`, `payment_ref: BytesN<32>`, `settled_at: u64` | Paid via Soroban token transfer. |
+| `DirectSettlementRecorded` | `("direct_settlement_recorded", invoice_id, issuer)` | `payment_ref: BytesN<32>`, `paid_amount: i128`, `settled_at: u64` | Reconciled after direct L1 payment. |
+| `InvoiceCancelled` | `("invoice_cancelled", invoice_id, issuer)` | none | Invoice cancelled. |
+| `PauseChanged` | `("pause_changed", admin)` | `paused: bool` | Admin pauses or resumes. |
+| `FeeChanged` | `("fee_changed", admin)` | `previous_fee_bps: u32`, `new_fee_bps: u32` | Admin changes the fee. |
+| `TreasuryChanged` | `("treasury_changed", admin)` | `treasury: Address` | Admin changes the treasury. |
+| `AdminChanged` | `("admin_changed", previous_admin, new_admin)` | none | Admin role handed over. |
+| `ContractUpgraded` | `("contract_upgraded", admin)` | `new_wasm_hash: BytesN<32>`, `new_version: u32` | Contract Wasm upgraded. |
 
 ---
 
@@ -223,7 +359,7 @@ All events are emitted using `env.events().publish(topics, data)`:
 The backend interacts with the smart contract via **Soroban RPC** (`@stellar/stellar-sdk` `rpc.Server`):
 
 ### 6.1 Verifying `pay_invoice` Transactions
-1. Payer submits signed contract invocation and receives `transactionHash`.
+1. Payer submits a signed contract invocation and receives `transactionHash`.
 2. Backend calls Soroban RPC:
    ```typescript
    const txResponse = await sorobanServer.getTransaction(transactionHash);
@@ -231,31 +367,42 @@ The backend interacts with the smart contract via **Soroban RPC** (`@stellar/ste
 3. Backend validates:
    - `txResponse.status === 'SUCCESS'`
    - `txResponse.ledger > 0`
-   - Scans contract events in `txResponse.resultMetaXdr` to verify the `pay` event topic contains the expected `invoice_id`.
+   - Contract events contain an `invoice_paid` topic whose `invoice_id` matches the expected id.
 
 ### 6.2 Reading Registry State Directly
-Backend or external auditor can query the contract's read-only function without submitting a transaction:
+A backend or external auditor can query the read-only functions without submitting a transaction:
 ```typescript
 const contract = new Contract(INVOICE_REGISTRY_CONTRACT_ID);
 const op = contract.call('get_invoice', xdr.ScVal.scvBytes(invoiceIdBuffer));
 const result = await sorobanServer.simulateTransaction(dummyTxWithOp);
-// Parses ScVal into InvoiceRecord struct
+// Parses ScVal into the InvoiceRecord struct
 ```
+
+Use `get_issuer_invoice_count` and `get_issuer_invoices` for merchant dashboards, `get_stats` for aggregate metrics, and `get_config` to read the current fee, treasury and pause state.
+
+### 6.3 Fee Accounting
+`pay_invoice` produces two token transfers in the same invocation: `amount - fee` to the issuer and `fee` to `Config.treasury`. Indexers should attribute both transfers to the invoice. For `record_direct_settlement`, the fee is zeroed and no tokens move; fee settlement is off-chain.
 
 ---
 
-## 7. TypeScript Client Bindings Strategy
+## 7. Build & TypeScript Client Bindings Strategy
 
-To maintain strong cross-repository typing without circular dependencies:
-1. `bill-generator-contracts` compiles the Wasm binary:
-   ```bash
-   stellar contract build
-   ```
-2. Generate TypeScript bindings using the official Stellar CLI:
-   ```bash
-   stellar contract bindings typescript \
-     --wasm target/wasm32-unknown-unknown/release/invoice_registry.wasm \
-     --id CA... \
-     --output-dir packages/invoice-registry-client
-   ```
-3. The generated client package provides typed methods (`register_invoice`, `pay_invoice`, `get_invoice`) and ScVal conversions for use in `bill-generator-backend` and `bill-generator-frontend`.
+Contracts built with `soroban-sdk` v30 **must** be built with `stellar-cli` v30.0.0+ so that the contract spec is shaken correctly. Plain `cargo build` is not a supported release build.
+
+```bash
+# 1. Install the toolchain and Wasm target
+rustup target add wasm32v1-none
+# Install stellar-cli v30.0.0 or newer
+
+# 2. Build the optimized contract
+stellar contract build
+# Output: target/wasm32v1-none/release/invoice_registry.wasm
+
+# 3. Generate TypeScript bindings
+stellar contract bindings typescript \
+  --wasm target/wasm32v1-none/release/invoice_registry.wasm \
+  --id CA... \
+  --output-dir packages/invoice-registry-client
+```
+
+The generated client package provides typed methods (`register_invoice`, `pay_invoice`, `get_invoice`, `get_issuer_invoices`, ...) and ScVal conversions for use in `bill-generator-backend` and `bill-generator-frontend`.

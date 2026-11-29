@@ -2,8 +2,10 @@
 
 all: build
 
+# soroban-sdk v30 requires stellar-cli v30+ so the contract spec is shaken
+# correctly; a plain `cargo build` is not a supported release build.
 build:
-	cargo build --target wasm32-unknown-unknown --release
+	stellar contract build
 
 test:
 	cargo test
