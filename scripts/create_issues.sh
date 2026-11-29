@@ -34,7 +34,7 @@ Enable merchants to commit multiple invoices in a single transaction invocation 
 
 ### Tech Stack
 - Rust 1.84+
-- soroban-sdk v22.0.0"
+- soroban-sdk v30.0.0"
 
 # Issue 2
 gh issue create --repo "$REPO" \
@@ -51,14 +51,14 @@ Add a read-only instance query method \`get_issuer_stats(issuer: Address) -> Iss
 
 ### Tech Stack
 - Rust 1.84+
-- soroban-sdk v22.0.0"
+- soroban-sdk v30.0.0"
 
 # Issue 3
 gh issue create --repo "$REPO" \
   --title "test(contracts): add comprehensive test cases for state TTL extension under heavy simulation" \
   --label "complexity:medium,type:test" \
   --body "### Summary
-Expand integration tests to verify entry lifetime management (\`extend_ttl\`) for persistent storage records across simulated ledger jumps up to Protocol 22 maximum threshold.
+Expand integration tests to verify entry lifetime management (\`extend_ttl\`) for persistent storage records across simulated ledger jumps up to Protocol 30 maximum threshold.
 
 ### Acceptance Criteria
 - [ ] Write integration test verifying \`InvoiceRecord\` survives 50,000 ledger advancement.
@@ -67,7 +67,7 @@ Expand integration tests to verify entry lifetime management (\`extend_ttl\`) fo
 
 ### Tech Stack
 - Rust 1.84+
-- soroban-sdk v22.0.0 test harness"
+- soroban-sdk v30.0.0 test harness"
 
 # Issue 4
 gh issue create --repo "$REPO" \
@@ -83,7 +83,7 @@ When an invoice is reconciled via \`record_direct_settlement\`, ensure a special
 
 ### Tech Stack
 - Rust 1.84+
-- soroban-sdk v22.0.0"
+- soroban-sdk v30.0.0"
 
 # Issue 5
 gh issue create --repo "$REPO" \
@@ -99,7 +99,7 @@ Audit the \`DataKey\` enum variants and struct representations to minimize seria
 
 ### Tech Stack
 - Rust 1.84+
-- soroban-sdk v22.0.0"
+- soroban-sdk v30.0.0"
 
 # Issue 6
 gh issue create --repo "$REPO" \
@@ -116,7 +116,7 @@ Implement a secure, multi-step contract upgrade mechanism (\`upgrade(new_wasm_ha
 
 ### Tech Stack
 - Rust 1.84+
-- soroban-sdk v22.0.0"
+- soroban-sdk v30.0.0"
 
 # Issue 7
 gh issue create --repo "$REPO" \

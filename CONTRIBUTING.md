@@ -27,14 +27,15 @@ We use an issue-first workflow:
 ## 2. Development & Toolchain Setup
 
 ### Prerequisites
-- **Rust:** `1.84+`
-- **Target:** `wasm32-unknown-unknown`
+- **Rust:** `stable`
+- **Target:** `wasm32v1-none`
 - **Components:** `clippy`, `rustfmt`
-- **Soroban SDK:** `v22.0.0` (Protocol 22)
+- **Soroban SDK:** `v30.0.0` (Protocol 30)
+- **Stellar CLI:** `v30.0.0+` (required by `soroban-sdk` v30)
 
 ```bash
 # Add WebAssembly compilation target
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Add linters
 rustup component add clippy rustfmt
@@ -53,8 +54,8 @@ cargo fmt --all -- --check
 # 3. Run Clippy with zero warnings tolerated
 cargo clippy --all-targets -- -D warnings
 
-# 4. Compile WebAssembly binary
-cargo build --target wasm32-unknown-unknown --release
+# 4. Compile WebAssembly binary (stellar-cli v30+ required)
+stellar contract build
 ```
 
 ---

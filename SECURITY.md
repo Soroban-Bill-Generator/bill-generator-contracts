@@ -6,7 +6,8 @@ Security updates and patches are actively maintained for the following versions 
 
 | Version | Target Protocol | Status |
 | :--- | :--- | :--- |
-| `0.1.x` | Protocol 22 (Soroban SDK v22.0.0) | Supported (Active Testnet) |
+| `0.2.x` | Protocol 30 (Soroban SDK v30.0.0) | Supported (current source) |
+| `0.1.x` | Protocol 22 (Soroban SDK v22.0.0) | Legacy (old Testnet deployment) |
 | `< 0.1.0` | Pre-release | Unsupported |
 
 ---

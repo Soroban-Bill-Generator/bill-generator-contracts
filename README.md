@@ -13,8 +13,8 @@
     <img src="https://img.shields.io/github/actions/workflow/status/techAlhaji/bill-generator-contracts/ci.yml?branch=main&label=CI%20Build" alt="CI Build" />
   </a>
   <img src="https://img.shields.io/badge/Rust-1.84%2B-orange.svg" alt="Rust 1.84+" />
-  <img src="https://img.shields.io/badge/Soroban%20SDK-v22.0.0-blueviolet.svg" alt="Soroban SDK v22.0.0" />
-  <img src="https://img.shields.io/badge/Protocol-22-blue.svg" alt="Protocol 22" />
+  <img src="https://img.shields.io/badge/Soroban%20SDK-v30.0.0-blueviolet.svg" alt="Soroban SDK v30.0.0" />
+  <img src="https://img.shields.io/badge/Protocol-30-blue.svg" alt="Protocol 30" />
   <a href="https://stellar.expert/explorer/testnet/contract/CCG6V5QEJZ2QI7EXIRVQXCHUIFUROXUBMZPTSCRJHOO35CAQ2HZ6IJGC">
     <img src="https://img.shields.io/badge/Stellar%20Testnet-Deployed-success.svg" alt="Stellar Testnet Deployed" />
   </a>
@@ -26,7 +26,7 @@
   </a>
 </p>
 
-> 📖 **Live Documentation Portal:** Full Protocol 22 smart contract specifications, method signatures, testnet explorer links, and error code references are hosted at **[https://techalhaji.github.io/bill-generator-frontend/](https://techalhaji.github.io/bill-generator-frontend/)**.
+> 📖 **Live Documentation Portal:** Full smart contract specifications, method signatures, testnet explorer links, and error code references are hosted at **[https://techalhaji.github.io/bill-generator-frontend/](https://techalhaji.github.io/bill-generator-frontend/)**.
 
 ---
 
@@ -52,7 +52,7 @@ Rather than polluting public ledger state with private customer details, item de
 
 ## 3. Active Testnet Deployment
 
-The `invoice_registry` smart contract is actively deployed and initialized on the official **Stellar Testnet** (Protocol 22):
+The v0.1.0 `invoice_registry` smart contract is deployed on the official **Stellar Testnet** (Protocol 22):
 
 | Parameter | Value |
 | :--- | :--- |
@@ -64,19 +64,28 @@ The `invoice_registry` smart contract is actively deployed and initialized on th
 | **Contract Creation Tx** | [`c0ddc3dc...`](https://stellar.expert/explorer/testnet/tx/c0ddc3dc00868055e7765af4c40ccbaa4f951447e8015e246337a3870d269d86) |
 | **Initialization Tx** | [`e1e0b095...`](https://stellar.expert/explorer/testnet/tx/e1e0b095ec6471f0f91a1c20a2f7851e6396e389018238d3a0ace977300ec62d) |
 
+> ⚠️ The table above describes the v0.1.0 (Protocol 22) deployment. The current v0.2.0 source targets Protocol 30 (`soroban-sdk` v30) and must be rebuilt and redeployed with `stellar-cli` v30+ before the address above exposes the interface documented below.
+
 ---
 
 ## 4. Contract Methods & Interface
 
 | Method | Parameters | Auth Required | Description |
 | :--- | :--- | :--- | :--- |
-| `initialize` | `admin: Address` | None (One-time) | Initializes admin address and emits contract `init` event. |
-| `register_invoice` | `issuer: Address`, `invoice_id: BytesN<32>`, `amount: i128`, `token: Address`, `content_hash: BytesN<32>` | `issuer.require_auth()` | Records on-chain invoice commitment in `Unpaid` status. Prevents duplicates. |
-| `pay_invoice` | `payer: Address`, `invoice_id: BytesN<32>` | `payer.require_auth()` | Atomically transfers tokens from payer to issuer via SEP-41 token client, marks status `Paid`. |
-| `record_direct_settlement` | `issuer: Address`, `invoice_id: BytesN<32>`, `payment_ref: BytesN<32>` | `issuer.require_auth()` | Reconciles verified direct L1 Stellar Classic payment on-chain with payment reference. |
-| `cancel_invoice` | `issuer: Address`, `invoice_id: BytesN<32>` | `issuer.require_auth()` | Cancels an unpaid invoice. Prohibited if already settled. |
-| `get_invoice` | `invoice_id: BytesN<32>` | Read-only | Returns `Option<InvoiceRecord>` and auto-extends persistent storage TTL. |
-| `get_admin` | None | Read-only | Returns `Option<Address>` of the contract administrator. |
+| `__constructor` | `admin: Address`, `treasury: Address`, `fee_bps: u32` | None (runs at deployment) | Sets admin, fee treasury, fee (max 10%) and initializes stats. |
+| `register_invoice` | `issuer: Address`, `invoice_id: BytesN<32>`, `amount: i128`, `token: Address`, `content_hash: BytesN<32>`, `due_at: u64` | `issuer.require_auth()` | Records an invoice commitment in `Unpaid` status with a frozen fee. Rejects duplicates, non-positive amounts, past due dates and paused state. |
+| `pay_invoice` | `payer: Address`, `invoice_id: BytesN<32>` | `payer.require_auth()` | Transfers `amount - fee` to the issuer and `fee` to the treasury in one atomic invocation, then marks status `Paid`. Rejected after `due_at`. |
+| `record_direct_settlement` | `issuer: Address`, `invoice_id: BytesN<32>`, `payment_ref: BytesN<32>`, `paid_amount: i128` | `issuer.require_auth()` | Reconciles a verified Stellar Classic payment; requires `paid_amount >= amount`, zeroes the fee, and moves no tokens. |
+| `cancel_invoice` | `issuer: Address`, `invoice_id: BytesN<32>` | `issuer.require_auth()` | Cancels an unpaid invoice. Available even while paused. |
+| `set_paused` | `admin: Address`, `paused: bool` | `admin.require_auth()` | Pauses or resumes registrations and settlements. |
+| `set_fee_bps` | `admin: Address`, `fee_bps: u32` | `admin.require_auth()` | Updates the fee for future invoices (existing invoices keep their frozen fee). |
+| `set_treasury` | `admin: Address`, `treasury: Address` | `admin.require_auth()` | Updates the platform-fee recipient. |
+| `transfer_admin` | `admin: Address`, `new_admin: Address` | Both addresses | Hands over the admin role; requires consent from both parties. |
+| `upgrade` | `admin: Address`, `new_wasm_hash: BytesN<32>` | `admin.require_auth()` | Upgrades the contract Wasm and increments the config version. |
+| `get_invoice` | `invoice_id: BytesN<32>` | Read-only | Returns `Option<InvoiceRecord>` and extends its TTL. |
+| `get_config` / `get_admin` / `get_stats` | – | Read-only | Return contract configuration, admin address and aggregate counters. |
+| `get_issuer_invoice_count` | `issuer: Address` | Read-only | Returns the number of invoices registered by an issuer. |
+| `get_issuer_invoices` | `issuer: Address`, `offset: u32`, `limit: u32` | Read-only | Returns a page of invoice ids (max page size 50). |
 
 ---
 
@@ -84,8 +93,8 @@ The `invoice_registry` smart contract is actively deployed and initialized on th
 
 ### Prerequisites
 - [Rust 1.84+](https://rustup.rs/)
-- Target: `wasm32-unknown-unknown`
-- Optional: `stellar-cli` v22+
+- Target: `wasm32v1-none`
+- `stellar-cli` v30.0.0+ (required to build with `soroban-sdk` v30)
 
 ```bash
 # 1. Clone repository
@@ -93,7 +102,7 @@ git clone https://github.com/techAlhaji/bill-generator-contracts.git
 cd bill-generator-contracts
 
 # 2. Add Wasm target & linters
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 rustup component add clippy rustfmt
 
 # 3. Run unit tests
@@ -104,7 +113,8 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 
 # 5. Build optimized release WebAssembly binary
-cargo build --target wasm32-unknown-unknown --release
+stellar contract build
+# Output: target/wasm32v1-none/release/invoice_registry.wasm
 ```
 
 ---
